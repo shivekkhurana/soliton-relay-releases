@@ -1,0 +1,59 @@
+# Tests a Windows build on a real Windows computer. Started by `make windows-test`,
+# which uploads the files to a temporary draft release and deletes it afterwards.
+name: Windows smoke test
+run-name: Windows smoke test ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Draft release with the Windows package and windows-update-tests.zip
+        required: true
+      version:
+        description: Version of the Windows package
+        required: true
+
+# Reading a draft release needs write access to contents.
+permissions:
+  contents: write
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ inputs.tag }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$env:TAG" --repo "$env:GITHUB_REPOSITORY" --dir build
+          Expand-Archive "build/soliton-weighbridge-relay-$env:VERSION-windows-amd64.zip" app
+          Expand-Archive build/windows-update-tests.zip tests
+      # Replaces running programs, starts them, goes back after failed starts and
+      # resumes a cut-off update, with small stand-ins for the app.
+      - name: Update tests
+        shell: pwsh
+        working-directory: tests
+        run: |
+          $env:WEIGHBRIDGE_FAKE_APPS = "$PWD/fakes"
+          ./update.test.exe "-test.v" "-test.timeout=15m"
+          if ($LASTEXITCODE) { exit 1 }
+      # The runner has no graphics card. Mesa draws in software instead.
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-mesa
+      - name: Open the app
+        shell: pwsh
+        run: ./smoke/open.ps1 -Folder "app/soliton-weighbridge-relay-$env:VERSION" -Version $env:VERSION -Msys "${{ runner.temp }}/msys64"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: results
+          if-no-files-found: ignore
