@@ -1,40 +1,51 @@
-# Opens the app with its own data folder, checks that it runs and reports, takes a
-# picture and asks it to quit.
+# Opens the app with its own data folder, checks that it stays open and reports,
+# takes pictures and asks it to quit.
 param([string]$Folder, [string]$Version, [string]$Msys)
-$ErrorActionPreference = "Stop"
-New-Item -ItemType Directory -Force results | Out-Null
+. "$PSScriptRoot/common.ps1"
 $exe = (Resolve-Path "$Folder/soliton-weighbridge-relay.exe").Path
-
-# Software OpenGL next to the app; only this test needs it.
-$bin = Get-ChildItem $Msys, "C:/msys64" -Recurse -Filter opengl32.dll -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "mingw64" } | Select-Object -First 1
-if (-not $bin) { throw "Mesa is not installed" }
-Copy-Item "$($bin.DirectoryName)/*.dll" (Split-Path $exe)
-
+Copy-Item "$(Find-Mesa $Msys)/*.dll" (Split-Path $exe)
 $data = Join-Path $env:RUNNER_TEMP "relay-data"
 New-Item -ItemType Directory -Force $data | Out-Null
 $env:WEIGHBRIDGE_CONFIG_DIR = $data
+$start = Get-Date
 $app = Start-Process $exe -ArgumentList open -PassThru -RedirectStandardError results/stderr.txt
+$null = $app.Handle # keeps the exit code readable
+
+function Stop-Test([string]$Reason) {
+    Save-Picture "failed"
+    if ($app.HasExited) { Write-Host ("the app ended {0:n1} s after its start with code 0x{1:X8}" -f ($app.ExitTime - $start).TotalSeconds, $app.ExitCode) }
+    else { $app.Kill() }
+    Write-Host "---- what it wrote"; Get-Content results/stderr.txt | Write-Host
+    Get-ChildItem $data -Recurse | Select-Object Name, Length | Out-String | Write-Host
+    Get-Content "$data/update/*.log" -ErrorAction SilentlyContinue | Write-Host
+    Write-Host "---- crashes"; Show-Crashes $start
+    throw $Reason
+}
+
 $status = Join-Path $data "monitor.json"
 foreach ($i in 1..60) {
     Start-Sleep 1
-    if ($app.HasExited) { Get-Content results/stderr.txt; throw "the app ended with code $($app.ExitCode)" }
-    if (Test-Path $status) { break }
+    $app.Refresh()
+    if ($app.HasExited) { Stop-Test "the app ended while it was starting" }
+    if ((Test-Path $status) -and $app.MainWindowHandle -ne 0) { break }
 }
-if (-not (Test-Path $status)) { throw "the relay does not report" }
-Start-Sleep 10
-$app.Refresh()
-if ($app.HasExited) { throw "the app ended" }
-if ($app.MainWindowHandle -eq 0) { throw "the app has no window" }
-if (-not (Test-Path (Join-Path $data "tickets.sqlite3"))) { throw "no ticket database" }
+if (-not (Test-Path $status)) { Stop-Test "the relay does not report" }
+if ($app.MainWindowHandle -eq 0) { Stop-Test "the app has no window" }
+Save-Picture "app-opened"
+# Longer than the 15 seconds after which it first looks for updates.
+foreach ($i in 1..25) {
+    Start-Sleep 1
+    $app.Refresh()
+    if ($app.HasExited) { Stop-Test "the app ended by itself" }
+    if (-not $app.Responding) { Stop-Test "the window does not respond" }
+}
+Save-Picture "app"
+if (-not (Test-Path (Join-Path $data "tickets.sqlite3"))) { Stop-Test "no ticket database" }
 $shown = (Get-Content $status -Raw | ConvertFrom-Json).Version
-if ($shown -ne $Version) { throw "the app is version $shown" }
-
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-$picture = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
-[System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
-$picture.Save((Join-Path (Resolve-Path results) "app.png"))
+if ($shown -ne $Version) { Stop-Test "the app is version $shown" }
 
 New-Item (Join-Path $data "window-quit") | Out-Null
-if (-not $app.WaitForExit(20000)) { $app.Kill(); throw "the app did not quit" }
-Write-Host "the app opened, reported version $shown and quit"
+if (-not $app.WaitForExit(20000)) { Stop-Test "the app did not quit" }
+if ($app.ExitCode -ne 0) { Stop-Test "the app did not quit cleanly" }
+Get-Content results/stderr.txt | Write-Host
+Write-Host "the app opened, reported version $shown, stayed open and quit"
